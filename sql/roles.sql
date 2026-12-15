@@ -1,25 +1,58 @@
--- 1. Создаем 3 роли (по заданию)
-CREATE ROLE credit_analyst LOGIN PASSWORD 'secure123';
-CREATE ROLE credit_operator LOGIN PASSWORD 'secure123';
-CREATE ROLE loan_committee LOGIN PASSWORD 'secure123';
+-- Групповые роли. Логины участников отдельно получают членство.
+BEGIN;
 
--- 2. Даем доступ к вашей схеме lending_analysis
-GRANT USAGE ON SCHEMA lending_analysis TO credit_analyst, credit_operator, loan_committee;
+DO $$
+DECLARE
+    role_name text;
+BEGIN
+    FOREACH role_name IN ARRAY ARRAY['credit_analyst', 'credit_operator', 'loan_committee', 'admin_dba']
+    LOOP
+        IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = role_name) THEN
+            EXECUTE format('CREATE ROLE %I NOLOGIN', role_name);
+        ELSE
+            -- Старые групповые роли больше не принимают прямые подключения.
+            EXECUTE format('ALTER ROLE %I NOLOGIN PASSWORD NULL', role_name);
+        END IF;
+    END LOOP;
+END;
+$$;
 
--- 3. ПРАВА ДЛЯ АНАЛИТИКА (Только чтение обезличенных данных)
--- Аналитик видит финансы, договоры и оценки, но не видит сырые ПДн клиентов (customers)
-GRANT SELECT ON lending_analysis.borrowers TO credit_analyst;
-GRANT SELECT ON lending_analysis.borrower_financials TO credit_analyst;
-GRANT SELECT ON lending_analysis.loan_contracts TO credit_analyst;
-GRANT SELECT ON lending_analysis.credit_assessments TO credit_analyst;
+REVOKE ALL ON SCHEMA lending_analysis FROM PUBLIC;
+REVOKE ALL ON ALL TABLES IN SCHEMA lending_analysis FROM PUBLIC;
+REVOKE ALL ON ALL SEQUENCES IN SCHEMA lending_analysis FROM PUBLIC;
+REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA lending_analysis FROM PUBLIC;
 
--- 4. ПРАВА ДЛЯ ОПЕРАТОРА (Оформление заявок и выдача)
--- Оператор может создавать и менять заявки и выдачи, но не может их удалять
-GRANT SELECT, INSERT, UPDATE ON lending_analysis.loan_applications TO credit_operator;
-GRANT SELECT, INSERT, UPDATE ON lending_analysis.issued_loans TO credit_operator;
-GRANT SELECT ON lending_analysis.customers TO credit_operator;
+-- Снимаем старые табличные GRANT из предыдущего варианта проекта.
+REVOKE ALL ON ALL TABLES IN SCHEMA lending_analysis
+    FROM credit_analyst, credit_operator, loan_committee, admin_dba;
+GRANT USAGE ON SCHEMA lending_analysis TO credit_analyst, credit_operator, loan_committee, admin_dba;
 
--- 5. ПРАВА ДЛЯ КОМИТЕТА (Только чтение всей аналитики для принятия решений)
-GRANT SELECT ON ALL TABLES IN SCHEMA lending_analysis TO loan_committee;
--- Комитету не нужно видеть сырые логи аудита
-REVOKE SELECT ON lending_analysis.audit_log FROM loan_committee;
+GRANT SELECT ON lending_analysis.v_retail_summary, lending_analysis.v_corporate_risk_summary
+    TO credit_analyst;
+
+GRANT SELECT, INSERT ON lending_analysis.customers, lending_analysis.loan_applications,
+    lending_analysis.credit_assessments, lending_analysis.borrowers, lending_analysis.loan_contracts,
+    lending_analysis.collateral TO credit_operator;
+GRANT SELECT ON lending_analysis.issued_loans TO credit_operator;
+GRANT UPDATE (application_date, loan_purpose, loan_status, principal_ngn, interest_rate_annual,
+    tenor_months, monthly_payment_ngn) ON lending_analysis.loan_applications TO credit_operator;
+GRANT UPDATE (state, employment_type, salary_ngn, debt_to_income_ratio, credit_score, salary_detected)
+    ON lending_analysis.credit_assessments TO credit_operator;
+GRANT UPDATE (outstanding_ngn) ON lending_analysis.loan_contracts TO credit_operator;
+GRANT UPDATE (collateral_type, appraised_value_ngn) ON lending_analysis.collateral TO credit_operator;
+
+GRANT SELECT ON lending_analysis.customers, lending_analysis.loan_applications,
+    lending_analysis.credit_assessments, lending_analysis.issued_loans, lending_analysis.borrowers,
+    lending_analysis.borrower_financials, lending_analysis.loan_contracts, lending_analysis.collateral,
+    lending_analysis.mv_borrower_risk, lending_analysis.v_retail_summary,
+    lending_analysis.v_corporate_risk_summary TO loan_committee;
+
+GRANT SELECT ON ALL TABLES IN SCHEMA lending_analysis TO admin_dba;
+GRANT SELECT ON ALL SEQUENCES IN SCHEMA lending_analysis TO admin_dba;
+GRANT MAINTAIN ON ALL TABLES IN SCHEMA lending_analysis TO admin_dba;
+GRANT pg_read_all_stats TO admin_dba;
+
+GRANT EXECUTE ON FUNCTION lending_analysis.get_credit_risk(text), lending_analysis.report_date(),
+    lending_analysis.risk_band(numeric, numeric) TO loan_committee, admin_dba;
+
+COMMIT;
